@@ -95,6 +95,57 @@ void CheckEqualArms() {
     Require(result == &same, "a select whose arms become equal after folding was not replaced by that value");
 }
 
+IrValue& notZero(Program& p, IrValue& value, bool zeroFirst) {
+    auto& zero = p.builder.Constant(0u);
+    return p.builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {zeroFirst ? &zero : &value, zeroFirst ? &value : &zero});
+}
+
+IrValue& bitwiseAnd(Program& p, IrValue& left, IrValue& right) {
+    return p.builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&left, &right});
+}
+
+void CheckMaskNarrowing() {
+    for (const bool zeroFirst : {false, true}) {
+        for (const bool maskFirst : {false, true}) {
+            Program p;
+            auto& mask = p.value();
+            auto& narrowing = p.value();
+            auto& narrowed = maskFirst ? bitwiseAnd(p, mask, narrowing) : bitwiseAnd(p, narrowing, mask);
+            const auto* result = p.folded(p.select(notZero(p, mask, zeroFirst), narrowed, mask));
+            Require(result == &narrowed, "select(x != 0, x & y, x) was not folded to x & y");
+        }
+    }
+}
+
+void CheckMaskNarrowingNeedsTheSameValue() {
+    {
+        Program p;
+        auto& mask = p.value();
+        auto& fallback = p.value();
+        auto& narrowed = bitwiseAnd(p, mask, p.value());
+        auto& condition = notZero(p, mask, false);
+        const auto* result = p.folded(p.select(condition, narrowed, fallback));
+        Require(Selects(result, &condition, &narrowed, &fallback), "select(x != 0, x & y, z) was folded although z is not x");
+    }
+    {
+        Program p;
+        auto& mask = p.value();
+        auto& narrowed = bitwiseAnd(p, mask, p.value());
+        auto& condition = p.builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&mask, &p.builder.Constant(1u)});
+        const auto* result = p.folded(p.select(condition, narrowed, mask));
+        Require(Selects(result, &condition, &narrowed, &mask), "select(x != 1, x & y, x) was folded although the test is not against zero");
+    }
+    {
+        Program p;
+        auto& mask = p.value();
+        auto& other = p.value();
+        auto& narrowed = bitwiseAnd(p, other, p.value());
+        auto& condition = notZero(p, mask, false);
+        const auto* result = p.folded(p.select(condition, narrowed, mask));
+        Require(Selects(result, &condition, &narrowed, &mask), "select(x != 0, w & y, x) was folded although the AND does not take x");
+    }
+}
+
 void CheckOtherCondition() {
     Program p;
     auto& kept = p.value();
@@ -112,6 +163,8 @@ int main() {
         CheckChain();
         CheckEqualArms();
         CheckOtherCondition();
+        CheckMaskNarrowing();
+        CheckMaskNarrowingNeedsTheSameValue();
         std::puts("constant select tests passed");
         return 0;
     } catch (const std::exception& error) {
