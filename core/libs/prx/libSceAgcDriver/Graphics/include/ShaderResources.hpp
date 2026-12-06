@@ -80,6 +80,11 @@ struct TextureCacheUse {
 TextureCacheUse TextureCacheUsage();
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
+struct SampledLookupKind {
+    bool view = false;
+    bool plainView = false;
+};
+SampledLookupKind SampledLookupKindForTest(const Context& context, std::span<const std::uint32_t> words, bool depthCompare = false);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
@@ -204,6 +209,15 @@ struct ImageTableReuseCounts {
     std::uint64_t variantRejected = 0;
     std::uint64_t arrayViewsShared = 0;
     std::uint64_t entryMemoHits = 0;
+    std::uint64_t viewsKept = 0;
+    std::uint64_t viewsRebound = 0;
+    std::uint64_t viewsFellBack = 0;
+    std::uint64_t viewsImageGone = 0;
+    std::uint64_t viewsPendingImage = 0;
+    std::uint64_t viewsDepthSurface = 0;
+    std::uint64_t viewsSampledGone = 0;
+    std::uint64_t viewsImportSet = 0;
+    std::uint64_t viewsSwitched = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
