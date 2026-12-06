@@ -671,12 +671,32 @@ bool replaceBinaryIdentity(IrValue& inst, IrType type, std::uint64_t identity) {
     return false;
 }
 
+const IrValue* nonZeroTested(const IrValue& condition) {
+    if (condition.Opcode() != IrOpcode::INotEqual32) return nullptr;
+    auto& left = resolveArg(condition, 0);
+    auto& right = resolveArg(condition, 1);
+    if (isImmediate(right, IrType::U32) && right.ImmediateU32() == 0u) return &left;
+    if (isImmediate(left, IrType::U32) && left.ImmediateU32() == 0u) return &right;
+    return nullptr;
+}
+
+bool foldMaskNarrowingSelect(IrValue& inst) {
+    if (inst.Opcode() != IrOpcode::SelectU32) return false;
+    const auto* tested = nonZeroTested(resolveArg(inst, 0));
+    auto& narrowed = resolveArg(inst, 1);
+    if (tested == nullptr || &resolveArg(inst, 2) != tested || narrowed.Opcode() != IrOpcode::BitwiseAnd32) return false;
+    if (&resolveArg(narrowed, 0) != tested && &resolveArg(narrowed, 1) != tested) return false;
+    replaceWith(inst, narrowed);
+    return true;
+}
+
 bool foldSelect(IrValue& inst) {
     auto& condition = resolveArg(inst, 0);
     if (isImmediate(condition, IrType::U1)) {
         replaceWith(inst, resolveArg(inst, condition.ImmediateBool() ? 1 : 2));
         return true;
     }
+    if (foldMaskNarrowingSelect(inst)) return true;
     bool folded = false;
     for (std::size_t arm = 1; arm <= 2; arm++) {
         auto& nested = resolveArg(inst, arm);
