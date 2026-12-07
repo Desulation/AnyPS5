@@ -48,6 +48,9 @@ constexpr std::uint32_t Viewed = 32;
 constexpr std::uint32_t EntryLimit = 4;
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t Format8888UNorm = 56;
+constexpr std::uint32_t Format10_11_11Float = 43;
+constexpr std::uint32_t Format5_9_9_9Float = 132;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t TexturesOffset = 65536;
 constexpr std::size_t BlockBytes = TexturesOffset + 2 * 65536;
@@ -84,9 +87,9 @@ std::uint64_t AddressOf(const void* data) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
 }
 
-std::array<std::uint32_t, 4> Image(const void* texels) {
+std::array<std::uint32_t, 4> Image(const void* texels, std::uint32_t format = Format32Float) {
     const auto address = AddressOf(texels);
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
 }
 
 std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
@@ -134,11 +137,11 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-void SetRecord(const GuestBlock& block, std::uint32_t record, std::uint32_t texture, const GuestBlock* texels = nullptr) {
+void SetRecord(const GuestBlock& block, std::uint32_t record, std::uint32_t texture, const GuestBlock* texels = nullptr, std::uint32_t format = Format32Float) {
     auto* words = block.Table() + record * (Stride / 4u);
     std::fill(words, words + Stride / 4u, 0u);
     std::copy(PointClamp.begin(), PointClamp.end(), words);
-    const auto image = Image((texels != nullptr ? *texels : block).Texels(texture));
+    const auto image = Image((texels != nullptr ? *texels : block).Texels(texture), format);
     std::copy(image.begin(), image.end(), words + 4);
 }
 
@@ -175,10 +178,11 @@ void SetOutput(const void* output) {
     std::copy(view.begin(), view.end(), Srt.begin() + 8);
 }
 
-void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture, std::span<const std::uint32_t> code = StoreCode) {
+void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture, std::span<const std::uint32_t> code = StoreCode, std::uint32_t format = Format32Float, std::uint32_t mips = 1) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto image = Image(block.Texels(texture));
+    const auto image = Image(block.Texels(texture), format);
     std::copy(image.begin(), image.end(), userData.begin() + 4);
+    userData[9] = (mips - 1u) << 4u;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{AddressOf(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -450,31 +454,84 @@ void RunPendingWriteBack(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     Expect(before, 3 - CpuWriteResolutions, CpuWriteResolutions + 1, "a write-back pending over an entry when its table is used again");
 }
 
-void RunViewedStore(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+bool PrepareViewedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain, float bias, std::uint32_t viewed = Viewed) {
     const auto& context = device.graphicsContext();
     if (context.hostImportAlignment == 0 || AgcDriver::Graphics::HostImportFor(context, AddressOf(block.Table()), BlockBytes) == nullptr) {
         Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "image table reuse: storage-viewed entries require host imports");
         std::puts("host imports are unavailable: a table of storage-viewed entries is not tested");
-        return;
+        return false;
     }
     if (!AgcDriver::GuestMemory::WriteWatched()) {
         std::puts("guest memory has no write watch: a table of storage-viewed entries is not tested");
-        return;
+        return false;
     }
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
-        const auto& texels = texture < Viewed ? block : plain;
-        Fill(texels, texture, 0.375f);
+        const auto& texels = texture < viewed ? block : plain;
+        Fill(texels, texture, bias);
         SetRecord(block, texture, texture, &texels);
     }
-    Require(!AgcDriver::Graphics::HostImportCovers(context, AddressOf(plain.Texels(Viewed)), TextureBytes), "image table reuse: the entries outside the storage-viewed block are host-imported");
+    Require(viewed == Records || !AgcDriver::Graphics::HostImportCovers(context, AddressOf(plain.Texels(viewed)), TextureBytes), "image table reuse: the entries outside the storage-viewed block are host-imported");
+    for (std::uint32_t key = 0; key < Records; ++key) Keys[key] = key;
     const auto srt = Buffer(block.Table(), Records * Stride);
+    const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
     std::copy(srt.begin(), srt.end(), Srt.begin());
+    std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
+    SetOutput(Output.data());
+    return true;
+}
+
+std::vector<float> StoredRow() {
+    std::vector<float> stored(Width);
+    for (std::uint32_t x = 0; x < Width; ++x) stored[x] = -4.0f - static_cast<float>(x);
+    return stored;
+}
+
+bool RunKeptViewsWith(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain, bool switched) {
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    if (!PrepareViewedTable(device, block, plain, 0.875f)) return false;
+    const auto result = Compile(device, block);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoKeptTableViews, switched);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto recorded = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of kept views sampled the wrong texels when recorded");
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view sampled the wrong texels");
+    Require(Dispatch(device, result, 40) == Row(plain.Texels(40)), "image table reuse: a snapshot entry beside kept views sampled the wrong texels");
+    Store(device, block, 23);
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(AddressOf(block.Texels(23)), TextureBytes) != nullptr, "image table reuse: the image store over a kept view left nothing pending, so the step tests nothing");
+    const auto stored = StoredRow();
+    Require(Dispatch(device, result, 23) == Row(stored.data()), "image table reuse: a kept view missed an image store left pending");
+    const auto after = AgcDriver::Graphics::ImageTableReuses();
+    RuntimeSwitches::Assign(RuntimeSwitch::NoKeptTableViews, false);
+    Require(after.reused - before.reused == 3 && after.resolved == before.resolved, "image table reuse: the table with kept views was resolved again (" + std::to_string(after.reused - before.reused) + " reused, " + std::to_string(after.resolved - before.resolved) + " resolved)");
+    if (switched) {
+        Require(after.viewsKept == recorded.viewsKept && after.viewsRebound == recorded.viewsRebound, "image table reuse: storage views were kept with APS5_NO_KEPT_TABLE_VIEWS set");
+    } else {
+        Require(before.viewsKept - recorded.viewsKept == Viewed, "image table reuse: the storage-view entries were not kept (" + std::to_string(before.viewsKept - recorded.viewsKept) + " kept)");
+        Require(after.viewsRebound - before.viewsRebound == 3 * Viewed && after.viewsFellBack == before.viewsFellBack, "image table reuse: kept views were looked up again (" + std::to_string(after.viewsRebound - before.viewsRebound) + " rebound, " + std::to_string(after.viewsFellBack - before.viewsFellBack) + " fell back)");
+    }
+    AgcDriver::Graphics::StorageTexture::FlushPending(AddressOf(block.Texels(23)), TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    Require(Row(block.Texels(23)) == Row(stored.data()), "image table reuse: the image store over a kept view wrote the wrong values");
+    return true;
+}
+
+bool RunKeptViews(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    return RunKeptViewsWith(device, block, plain, false);
+}
+
+bool RunKeptViewsSwitched(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    return RunKeptViewsWith(device, block, plain, true);
+}
+
+void RunViewedStore(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    if (!PrepareViewedTable(device, block, plain, 0.375f)) return;
     const auto result = Compile(device, block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of storage-viewed entries sampled the wrong entry");
     Store(device, block, 23);
-    std::vector<float> stored(Width);
-    for (std::uint32_t x = 0; x < Width; ++x) stored[x] = -4.0f - static_cast<float>(x);
+    const auto stored = StoredRow();
     const auto before = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 23) == Row(stored.data()), "image table reuse: a table reused over a storage-viewed entry an image store left pending sampled the old texels");
     Store(device, block, 23, RestoreCode);
@@ -496,8 +553,9 @@ void RunViewedStore(AgcDriver::VulkanDevice& device, const GuestBlock& block, co
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto kept = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, viewedOnly, 40) == Row(block.Texels(40)), "image table reuse: a table of only storage-viewed entries sampled the wrong entry");
-    Require(Dispatch(device, viewedOnly, 41) == Row(block.Texels(41)), "image table reuse: a table of only storage-viewed entries resolved again sampled the wrong entry");
-    Expect(kept, 0, 2, "a table of only storage-viewed entries, which has nothing to reuse");
+    Require(Dispatch(device, viewedOnly, 41) == Row(block.Texels(41)), "image table reuse: a table of only storage-viewed entries used again sampled the wrong entry");
+    if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoKeptTableViews)) Expect(kept, 0, 2, "a table of only storage-viewed entries, which has nothing to reuse");
+    else Expect(kept, 1, 1, "a table of only storage-viewed entries, kept as views");
 }
 
 bool RunEntryLimit(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -540,9 +598,9 @@ bool RunEntryLimit(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     return true;
 }
 
-std::array<std::uint32_t, 8> EntryWords(const GuestBlock& block, std::uint32_t texture) {
+std::array<std::uint32_t, 8> EntryWords(const GuestBlock& block, std::uint32_t texture, std::uint32_t format = Format32Float) {
     std::array<std::uint32_t, 8> words{};
-    const auto image = Image(block.Texels(texture));
+    const auto image = Image(block.Texels(texture), format);
     std::copy(image.begin(), image.end(), words.begin());
     return words;
 }
@@ -550,6 +608,286 @@ std::array<std::uint32_t, 8> EntryWords(const GuestBlock& block, std::uint32_t t
 std::vector<std::uint32_t> FilledRow(float value) {
     const std::vector<float> texels(Width, value);
     return Row(texels.data());
+}
+
+struct ViewStep {
+    std::uint64_t reused;
+    std::uint64_t resolved;
+    std::uint64_t kept;
+    std::uint64_t rebound;
+    std::uint64_t fellBack;
+};
+
+ViewStep ViewsSince(const AgcDriver::Graphics::ImageTableReuseCounts& before) {
+    const auto now = AgcDriver::Graphics::ImageTableReuses();
+    return {now.reused - before.reused, now.resolved - before.resolved, now.viewsKept - before.viewsKept, now.viewsRebound - before.viewsRebound, now.viewsFellBack - before.viewsFellBack};
+}
+
+std::string Text(const ViewStep& step) {
+    return std::to_string(step.reused) + " reused and " + std::to_string(step.resolved) + " resolved tables, " + std::to_string(step.kept) + " views kept, " + std::to_string(step.rebound) + " rebound and " + std::to_string(step.fellBack) + " fell back";
+}
+
+bool RunKeptViewEvicted(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    using AgcDriver::Graphics::StorageTexture;
+    if (!PrepareViewedTable(device, block, block, 0.125f, Records)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of only kept views sampled the wrong texels when recorded");
+    auto step = ViewsSince(before);
+    Require(step.kept == Records, "image table reuse: a table of only storage views was not recorded as kept views: " + Text(step));
+    std::weak_ptr<StorageTexture> evicted = StorageTexture::FindLive(AddressOf(block.Texels(21)), TextureBytes);
+    Require(!evicted.expired(), "image table reuse: a kept view has no live storage image");
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view whose storage image was evicted sampled the wrong texels");
+    step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.fellBack == Records && step.rebound == 0, "image table reuse: kept views whose storage images were evicted did not fall back to the full lookup: " + Text(step));
+    Require(AgcDriver::Graphics::ImageTableReuses().viewsImageGone - before.viewsImageGone == Records, "image table reuse: kept views whose storage images were evicted were not counted as fallen back for a missing image");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 22) == Row(block.Texels(22)), "image table reuse: a kept view made again after its storage image was evicted sampled the wrong texels");
+    step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.rebound == Records && step.fellBack == 0, "image table reuse: kept views that fell back were not rebound at the next use: " + Text(step));
+    device.WaitIdle();
+    Require(evicted.expired(), "image table reuse: a remembered table kept an evicted storage image alive");
+    return true;
+}
+
+bool RunKeptViewSampledEntryGone(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!PrepareViewedTable(device, block, block, 0.0625f, Records)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of only kept views sampled the wrong texels when recorded");
+    static_cast<void>(AgcDriver::Graphics::ReleaseTextureCaches(1));
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view whose sampled cache entry was released sampled the wrong texels");
+    auto step = ViewsSince(before);
+    const auto gone = AgcDriver::Graphics::ImageTableReuses().viewsSampledGone - before.viewsSampledGone;
+    if (gone == 0) {
+        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "image table reuse: a release of the texture caches dropped no sampled view whose storage image stayed cached, so a kept view without its sampled cache entry is not tested: " + Text(step));
+        std::puts("a release of the texture caches dropped no sampled view whose storage image stayed cached: a kept view without its sampled cache entry is not tested");
+        return true;
+    }
+    Require(step.reused == 1 && step.resolved == 0 && step.fellBack >= gone, "image table reuse: kept views whose sampled cache entries were released did not fall back to the full lookup: " + Text(step) + ", " + std::to_string(gone) + " without their entry");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 22) == Row(block.Texels(22)), "image table reuse: a kept view made again after its sampled cache entry was released sampled the wrong texels");
+    step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.rebound == Records && step.fellBack == 0, "image table reuse: kept views made again after their sampled cache entries were released were not rebound at the next use: " + Text(step));
+    return true;
+}
+
+bool RunKeptViewSuperseded(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    using AgcDriver::Graphics::StorageTexture;
+    if (!PrepareViewedTable(device, block, plain, 0.25f)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of kept views sampled the wrong texels when recorded");
+    const auto address = AddressOf(block.Texels(21));
+    const auto own = StorageTexture::FindLive(address, TextureBytes);
+    const auto old = Row(block.Texels(21));
+    Store(device, block, 21, StoreCode, Format8888UNorm);
+    const auto alias = StorageTexture::FindPending(address, TextureBytes);
+    Require(own != nullptr && alias != nullptr && alias != own, "image table reuse: a store through an 8888 unorm image of a kept view's surface left no pending image of its own, so the step tests nothing");
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto sampled = Dispatch(device, result, 21);
+    const auto step = ViewsSince(before);
+    StorageTexture::FlushPending(address, TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    const auto written = Row(block.Texels(21));
+    Require(written != old, "image table reuse: the store through another image of a kept view's surface wrote nothing, so the step tests nothing");
+    Require(sampled == written, std::string("image table reuse: a kept view whose surface an image of another format took with results pending sampled ") + (sampled == old ? "its old texels" : "neither its old texels nor the stored ones") + ": " + Text(step));
+    Require(step.reused == 1 && step.resolved == 0, "image table reuse: the table was resolved again after an image of another format took a kept view's surface: " + Text(step));
+    Require(Dispatch(device, result, 22) == Row(block.Texels(22)), "image table reuse: the table used after an image of another format took a kept view's surface sampled the wrong texels");
+    return true;
+}
+
+bool RunKeptViewSupersededByChain(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    using AgcDriver::Graphics::StorageTexture;
+    constexpr std::uint32_t Entry = Viewed - 1;
+    if (!PrepareViewedTable(device, block, plain, 0.375f)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of kept views sampled the wrong texels when recorded");
+    const auto address = AddressOf(block.Texels(Entry));
+    const auto own = StorageTexture::FindLive(address, TextureBytes);
+    Store(device, block, Entry, StoreCode, Format32Float, 2);
+    const auto chain = StorageTexture::FindPending(address, TextureBytes);
+    Require(own != nullptr && chain != nullptr && chain != own && chain->Descriptor().mipCount == 2u, "image table reuse: a store through a two-level image of a kept view's surface left no pending image of its own, so the step tests nothing");
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto stored = StoredRow();
+    Require(Dispatch(device, result, Entry) == Row(stored.data()), "image table reuse: a kept view whose surface a mip chain's image took with results pending sampled the wrong texels");
+    auto step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.fellBack == 1 && step.rebound == Viewed - 1, "image table reuse: a kept view whose surface a mip chain's image took did not fall back alone: " + Text(step));
+    Require(AgcDriver::Graphics::ImageTableReuses().viewsPendingImage - before.viewsPendingImage == 1, "image table reuse: a kept view whose surface a mip chain's image took was not counted as fallen back for another pending image");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, Entry) == Row(stored.data()), "image table reuse: an entry served by a mip chain's pending image sampled the wrong texels at the next use");
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view beside an entry served by a mip chain's pending image sampled the wrong texels");
+    step = ViewsSince(before);
+    Require(step.reused == 2 && step.resolved == 0 && step.fellBack == 0 && step.rebound == 2 * (Viewed - 1), "image table reuse: an entry served by another image's pending results stayed a kept view: " + Text(step));
+    StorageTexture::FlushPending(address, TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    return true;
+}
+
+bool RunKeptViewImportChanged(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain, const GuestBlock& imported) {
+    const auto& context = device.graphicsContext();
+    if (!PrepareViewedTable(device, block, plain, 0.5f)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of kept views sampled the wrong texels when recorded");
+    const auto kept = ViewsSince(before).kept;
+    Require(kept == Viewed, "image table reuse: the storage-view entries were not all kept (" + std::to_string(kept) + " kept)");
+    const auto generation = AgcDriver::Graphics::HostImportSetGeneration();
+    Require(AgcDriver::Graphics::HostImportFor(context, AddressOf(imported.Table()), BlockBytes) != nullptr && AgcDriver::Graphics::HostImportSetGeneration() != generation, "image table reuse: importing another block did not move the host-import set, so the step tests nothing");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view sampled the wrong texels after the host-import set changed");
+    auto step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.fellBack == kept && step.rebound == 0, "image table reuse: the kept views of a table did not all fall back after the host-import set changed: " + Text(step));
+    Require(AgcDriver::Graphics::ImageTableReuses().viewsImportSet - before.viewsImportSet == kept, "image table reuse: the kept views of a table were not counted as fallen back for a changed host-import set");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 22) == Row(block.Texels(22)), "image table reuse: the table used again after the host-import set changed sampled the wrong texels");
+    step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.rebound == kept && step.fellBack == 0, "image table reuse: kept views were not rebound at the use after the one that saw the host-import set change: " + Text(step));
+    return true;
+}
+
+bool RunViewsLeftLive(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    constexpr std::uint32_t RepackedEntry = 5;
+    constexpr std::uint32_t DepthEntry = 7;
+    const auto& context = device.graphicsContext();
+    if (!PrepareViewedTable(device, block, plain, 0.75f)) return false;
+    SetRecord(block, RepackedEntry, RepackedEntry, &block, Format10_11_11Float);
+    const AgcDriver::Graphics::DepthTarget target{AddressOf(block.Texels(DepthEntry)), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, RetakenClearDepth, 0};
+    Require(AgcDriver::Graphics::DepthSurfaceView(context, target, false) != VK_NULL_HANDLE, "image table reuse: the depth surface at an entry beside kept views was not created");
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto repacked = Dispatch(device, result, RepackedEntry);
+    const auto kept = ViewsSince(before).kept;
+    const auto copied = AgcDriver::Graphics::CachedSampledTexture(context, EntryWords(block, RepackedEntry, Format10_11_11Float));
+    if (copied == nullptr || copied->SharedStorageSource() == nullptr || !copied->IsDepthCopy()) std::puts("this device does not sample a 10_11_11 float surface through a copy of its storage image: a copied view left out of the kept views is not tested");
+    Require(kept == Viewed - 2u, "image table reuse: a table with a repacked entry and a depth surface entry kept " + std::to_string(kept) + " views, expected " + std::to_string(Viewed - 2u));
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, DepthEntry) == FilledRow(RetakenClearDepth), "image table reuse: an entry over a depth surface beside kept views did not sample its cleared depth plane");
+    Require(Dispatch(device, result, RepackedEntry) == repacked, "image table reuse: a repacked entry beside kept views sampled other texels when its table was reused");
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view beside a repacked entry and a depth surface entry sampled the wrong texels");
+    Require(Dispatch(device, result, 40) == Row(plain.Texels(40)), "image table reuse: a snapshot entry beside kept views and live entries sampled the wrong texels");
+    const auto step = ViewsSince(before);
+    Require(step.reused == 4 && step.resolved == 0 && step.rebound == 4 * (Viewed - 2u) && step.fellBack == 0, "image table reuse: a table with a repacked entry and a depth surface entry was not reused with only its plain views rebound: " + Text(step));
+    AgcDriver::Graphics::RetireDepthSurfaces(context.device, AddressOf(block.Texels(DepthEntry)), TextureBytes);
+    return true;
+}
+
+bool RunViewOfAnotherFormatsImage(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    constexpr std::uint32_t Entry = 9;
+    const auto& context = device.graphicsContext();
+    if (!PrepareViewedTable(device, block, plain, 0.5625f)) return false;
+    SetRecord(block, Entry, Entry, &block, Format5_9_9_9Float);
+    Store(device, block, Entry);
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto recorded = Dispatch(device, result, Entry);
+    const auto kept = ViewsSince(before).kept;
+    const auto viewed = AgcDriver::Graphics::CachedSampledTexture(context, EntryWords(block, Entry, Format5_9_9_9Float));
+    const auto source = viewed != nullptr ? viewed->SharedStorageSource() : nullptr;
+    if (source == nullptr || source->Descriptor().format != Format32Float) std::puts("a 5_9_9_9 float entry is not viewed through the pending 32 float image of its surface: a view of an image of a format the entry's own format cannot store as is not tested");
+    Require(kept == Viewed - 1u, "image table reuse: a table with an entry viewed through another format's pending image kept " + std::to_string(kept) + " views, expected " + std::to_string(Viewed - 1u));
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, Entry) == recorded, "image table reuse: an entry viewed through another format's pending image sampled other texels when its table was reused");
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view beside an entry viewed through another format's pending image sampled the wrong texels");
+    const auto step = ViewsSince(before);
+    Require(step.reused == 2 && step.resolved == 0 && step.rebound == 2 * (Viewed - 1u) && step.fellBack == 0, "image table reuse: a table with an entry viewed through another format's pending image was not reused with its plain views rebound: " + Text(step));
+    AgcDriver::Graphics::StorageTexture::FlushPending(AddressOf(block.Texels(Entry)), TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    return true;
+}
+
+bool RunKeptViewsCpuWrite(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    if (!PrepareViewedTable(device, block, plain, 0.4375f)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of kept views sampled the wrong texels when recorded");
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto old = Dispatch(device, result, 21);
+    auto step = ViewsSince(before);
+    Require(old == Row(block.Texels(21)) && step.reused == 1 && step.rebound == Viewed, "image table reuse: a table of kept views was not reused before a CPU write: " + Text(step));
+    Fill(block, 21, 0.9375f);
+    Require(Row(block.Texels(21)) != old, "image table reuse: the CPU write over a kept view changed nothing, so the step tests nothing");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view the CPU wrote before a new collect epoch kept its old texels");
+    step = ViewsSince(before);
+    Require(step.reused == 0 && step.resolved == 1 && step.rebound == 0, "image table reuse: a table of kept views was not resolved again in the collect epoch after a CPU write: " + Text(step));
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a kept view the CPU wrote sampled the wrong texels when its table was reused in the new epoch");
+    step = ViewsSince(before);
+    Require(step.reused == 1 && step.resolved == 0 && step.rebound == Viewed && step.fellBack == 0, "image table reuse: the table resolved after a CPU write was not reused with its views rebound: " + Text(step));
+    return true;
+}
+
+std::array<std::uint32_t, 8> KeyedEntryWords(const GuestBlock& block) {
+    constexpr std::uint32_t Side = 128;
+    constexpr std::uint32_t TileRenderTarget64KB = 0x1b;
+    constexpr std::uint32_t KeyedTexture = 64;
+    constexpr std::uint32_t KeysTexture = 48;
+    std::memset(block.Texels(KeysTexture), 0xff, static_cast<std::size_t>(Side) * Side * 4u / 256u);
+    const auto address = AddressOf(block.Texels(KeyedTexture));
+    const auto meta = AddressOf(block.Texels(KeysTexture)) >> 8u;
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((Side - 1u) & 3u) << 30u),
+        ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
+        0xfacu | (TileRenderTarget64KB << 20u) | (Type2D << 28u),
+        0u,
+        0u,
+        (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u),
+        static_cast<std::uint32_t>(meta >> 8u),
+    };
+}
+
+bool RunViewKinds(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    const auto& context = device.graphicsContext();
+    if (!PrepareViewedTable(device, block, block, 0.3125f, Records)) return false;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto plain = AgcDriver::Graphics::SampledLookupKindForTest(context, EntryWords(block, 21));
+    Require(plain.view && plain.plainView, "image table reuse: the sampled lookup of a host-imported 32 float surface is not a plain view of its storage image, so the kinds below test nothing");
+    const auto again = AgcDriver::Graphics::SampledLookupKindForTest(context, EntryWords(block, 21));
+    Require(again.view && again.plainView, "image table reuse: a sampled lookup that hits a cached plain view does not report it as one");
+    const auto compared = AgcDriver::Graphics::SampledLookupKindForTest(context, EntryWords(block, 22), true);
+    if (!compared.view) {
+        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "image table reuse: a depth-compare lookup of a host-imported 32 float surface is not a view of its storage image, so a depth-compare view left out of the kept views is not tested");
+        std::puts("a depth-compare lookup is not a view of a storage image: a depth-compare view left out of the kept views is not tested");
+    }
+    Require(!compared.plainView, "image table reuse: a depth-compare lookup counts as a plain view a table may keep");
+    const auto keyed = AgcDriver::Graphics::SampledLookupKindForTest(context, KeyedEntryWords(block));
+    if (!keyed.view) {
+        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "image table reuse: the lookup of a host-imported surface with DCC keys is not a view of its storage image, so a DCC-backed view left out of the kept views is not tested");
+        std::puts("the lookup of a surface with DCC keys is not a view of a storage image: a DCC-backed view left out of the kept views is not tested");
+    }
+    Require(!keyed.plainView, "image table reuse: a view of a surface with DCC keys counts as a plain view a table may keep");
+    return true;
+}
+
+bool RunKeptViewsSwitchedInEpoch(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& plain) {
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    if (!PrepareViewedTable(device, block, plain, 0.625f)) return false;
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 23) == Row(block.Texels(23)), "image table reuse: a table of kept views sampled the wrong texels when recorded");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoKeptTableViews, true);
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    const auto sampled = Dispatch(device, result, 21);
+    const auto step = ViewsSince(before);
+    const auto switched = AgcDriver::Graphics::ImageTableReuses().viewsSwitched - before.viewsSwitched;
+    RuntimeSwitches::Assign(RuntimeSwitch::NoKeptTableViews, false);
+    Require(switched == Viewed, "image table reuse: " + std::to_string(switched) + " kept views were counted as fallen back for APS5_NO_KEPT_TABLE_VIEWS, expected " + std::to_string(Viewed));
+    Require(sampled == Row(block.Texels(21)), "image table reuse: a kept view sampled the wrong texels after APS5_NO_KEPT_TABLE_VIEWS was set in its epoch");
+    Require(step.reused == 1 && step.resolved == 0 && step.rebound == 0, "image table reuse: kept views were rebound with APS5_NO_KEPT_TABLE_VIEWS set after their table was recorded: " + Text(step));
+    Require(Dispatch(device, result, 22) == Row(block.Texels(22)), "image table reuse: the table used after APS5_NO_KEPT_TABLE_VIEWS was unset again sampled the wrong texels");
+    return true;
 }
 
 ShaderRecompiler::RecompileResult CompileTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -876,6 +1214,52 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             if (!RunEntryLimit(*device, viewed)) return VulkanTestSkipped;
             std::puts("image table reuse: the entry limit test passed");
+            return 0;
+        }
+        if (selected == "--kept-views") {
+            GuestBlock viewed;
+            GuestBlock plain;
+            GuestBlock switchedViewed;
+            GuestBlock switchedPlain;
+            GuestBlock storeViewed;
+            GuestBlock storePlain;
+            GuestBlock writtenViewed;
+            GuestBlock writtenPlain;
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            if (!RunKeptViews(*device, viewed, plain) || !RunKeptViewsSwitched(*device, switchedViewed, switchedPlain) || !RunKeptViewsCpuWrite(*device, writtenViewed, writtenPlain)) return VulkanTestSkipped;
+            AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoKeptTableViews, true);
+            RunViewedStore(*device, storeViewed, storePlain);
+            AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoKeptTableViews, false);
+            std::puts("image table reuse: the kept views tests passed");
+            return 0;
+        }
+        if (selected == "--kept-view-fallbacks") {
+            GuestBlock evicted;
+            GuestBlock released;
+            GuestBlock superseded;
+            GuestBlock supersededPlain;
+            GuestBlock chained;
+            GuestBlock chainedPlain;
+            GuestBlock changed;
+            GuestBlock changedPlain;
+            GuestBlock imported;
+            GuestBlock live;
+            GuestBlock livePlain;
+            GuestBlock foreign;
+            GuestBlock foreignPlain;
+            GuestBlock switched;
+            GuestBlock switchedPlain;
+            GuestBlock kinds;
+#ifdef _WIN32
+            Require(_putenv_s("APS5_DEPTH_COPY_MIN_KIB", "0") == 0, "cannot set the depth copy's smallest surface");
+#else
+            Require(setenv("APS5_DEPTH_COPY_MIN_KIB", "0", 1) == 0, "cannot set the depth copy's smallest surface");
+#endif
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            if (!RunKeptViewEvicted(*device, evicted) || !RunKeptViewSampledEntryGone(*device, released) || !RunKeptViewSuperseded(*device, superseded, supersededPlain) || !RunKeptViewSupersededByChain(*device, chained, chainedPlain) || !RunKeptViewImportChanged(*device, changed, changedPlain, imported) || !RunViewsLeftLive(*device, live, livePlain) || !RunViewOfAnotherFormatsImage(*device, foreign, foreignPlain) || !RunKeptViewsSwitchedInEpoch(*device, switched, switchedPlain) || !RunViewKinds(*device, kinds)) return VulkanTestSkipped;
+            std::puts("image table reuse: the kept view fallbacks tests passed");
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "entry-memo") {
